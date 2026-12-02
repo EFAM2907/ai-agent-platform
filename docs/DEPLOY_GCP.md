@@ -395,6 +395,97 @@ curl "$API_URL/health"
 
   O borrar el proyecto entero (queda 30 días en "pendiente de eliminación").
 
+## 14. Despliegue continuo (CD) con GitHub Actions
+
+Con Git Flow, `dev` integra y `main` es producción: **solo `main` despliega**.
+
+```text
+push a main → CI (tests, docker, secrets, frontend) → aprobación manual
+            → construir 3 imágenes (etiqueta = SHA del commit) → subirlas
+            → desplegar litellm → api → mcp-server, comprobando cada uno
+```
+
+Piezas: el job `deploy` de [ci.yml](../.github/workflows/ci.yml) llama a
+[deploy.yml](../.github/workflows/deploy.yml). El CD solo cambia la imagen de
+cada servicio; variables, secretos, memoria, red e IAM siguen como se
+configuraron en los pasos anteriores.
+
+### Identidad: Workload Identity Federation
+
+GitHub no guarda ninguna llave de Google. En cada ejecución emite un token
+OIDC que dice qué repositorio, rama y *environment* corren; Google lo verifica
+y entrega una credencial de corta duración de `deploy-sa`.
+
+```powershell
+gcloud services enable sts.googleapis.com cloudresourcemanager.googleapis.com iamcredentials.googleapis.com
+gcloud iam service-accounts create deploy-sa --display-name="CD desde GitHub Actions"
+$DEPLOY = "serviceAccount:deploy-sa@$PROJECT_ID.iam.gserviceaccount.com"
+
+# Permisos: cada uno sobre un recurso concreto, ninguno a nivel de proyecto.
+gcloud artifacts repositories add-iam-policy-binding $REPO --location $REGION --member $DEPLOY --role roles/artifactregistry.writer
+foreach ($s in "api","litellm","mcp-server") {
+  gcloud run services add-iam-policy-binding $s --region $REGION --member $DEPLOY --role roles/run.developer
+}
+foreach ($sa in "api-sa","litellm-sa","mcp-sa") {
+  gcloud iam service-accounts add-iam-policy-binding "$sa@$PROJECT_ID.iam.gserviceaccount.com" --member $DEPLOY --role roles/iam.serviceAccountUser
+}
+
+# IDs numéricos (no cambian aunque se renombre el repo o la cuenta):
+#   gh api repos/<dueño>/<repo> --jq ".id, .owner.id"
+gcloud iam workload-identity-pools create github --location global --display-name "GitHub Actions"
+gcloud iam workload-identity-pools providers create-oidc github-oidc --location global --workload-identity-pool github `
+  --issuer-uri "https://token.actions.githubusercontent.com" `
+  --attribute-mapping "google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.ref=assertion.ref" `
+  --attribute-condition "assertion.repository_id=='<REPO_ID>' && assertion.repository_owner_id=='<OWNER_ID>' && assertion.ref=='refs/heads/main' && assertion.environment=='production'"
+
+$NUM = gcloud projects describe $PROJECT_ID --format="value(projectNumber)"
+gcloud iam service-accounts add-iam-policy-binding "deploy-sa@$PROJECT_ID.iam.gserviceaccount.com" --role roles/iam.workloadIdentityUser `
+  --member "principalSet://iam.googleapis.com/projects/$NUM/locations/global/workloadIdentityPools/github/attribute.repository_id/<REPO_ID>"
+```
+
+`deploy-sa` no puede leer secretos ni tiene rol sobre la base de datos. Aun
+así, quien despliega una imagen controla el código que corre con `api-sa`, que
+sí los lee: por eso importan la rama protegida y la aprobación.
+
+### GitHub: environment `production`
+
+En *Settings → Environments → production*: revisor obligatorio, solo la rama
+`main`, y estas variables (identificadores, no secretos):
+
+| Variable | Valor |
+|---|---|
+| `GCP_PROJECT_ID` | id del proyecto |
+| `GCP_REGION` | `us-central1` |
+| `GCP_WIF_PROVIDER` | `projects/<NUM>/locations/global/workloadIdentityPools/github/providers/github-oidc` |
+| `GCP_DEPLOY_SA` | `deploy-sa@<PROJECT_ID>.iam.gserviceaccount.com` |
+
+El repositorio es público, así que los logs del despliegue (id del proyecto y
+URLs de `run.app`) también lo son.
+
+### Aprobar, fallos y vuelta atrás
+
+- **Aprobar:** *Actions → la ejecución de CI en `main` → Review deployments*.
+  Si hay varias pendientes, rechaza las antiguas y aprueba la más reciente.
+  Aprobar una antigua falla a propósito porque `main` ya avanzó.
+- **Requisito:** Cloud SQL encendido. Con la base apagada, la revisión nueva de
+  la API no arranca y sigue sirviendo la anterior.
+- **Si falla un paso**, los siguientes no se ejecutan, pero lo ya desplegado
+  queda desplegado (por ejemplo, `litellm` nuevo con `api` anterior).
+- **Vuelta atrás:** apuntar el tráfico a la revisión anterior. No deshace las
+  migraciones de la base.
+
+  ```powershell
+  gcloud run revisions list --service api --region $REGION
+  gcloud run services update-traffic api --region $REGION --to-revisions <REVISION>=100
+  ```
+
+  Después de esto el servicio queda **fijado** a esa revisión: los siguientes
+  despliegues crean revisiones sin tráfico hasta ejecutar
+  `gcloud run services update-traffic api --region $REGION --to-latest`.
+
+El job `ai-agent-tools` no entra en el CD: se reconstruye a mano cuando se
+necesita (paso 11c).
+
 ## Segunda vuelta: pasar a red privada (opción A)
 
 Pasar `litellm` y `mcp-server` a `--ingress internal`, dar a `api` y a

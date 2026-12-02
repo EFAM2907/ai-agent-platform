@@ -5,6 +5,23 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project uses [Semantic Versioning](https://semver.org/). While the version is
 `0.x`, anything may still change between releases.
 
+## [Unreleased]
+
+### Added
+
+- Continuous delivery to Cloud Run (`.github/workflows/deploy.yml`): after CI
+  passes on `main` and a reviewer approves, the images are built, tagged with
+  the commit SHA, pushed and deployed, and each service is checked. GitHub
+  authenticates with Workload Identity Federation, with no stored keys.
+
+### Changed
+
+- CI no longer cancels an in-progress run on `main`.
+
+### Fixed
+
+- Alembic now sees every ORM model through a single registry (`app/models.py`).
+
 ## [0.1.0] - 2026-11-25
 
 First tagged release: a multi-tenant support agent (FastAPI API, LiteLLM
