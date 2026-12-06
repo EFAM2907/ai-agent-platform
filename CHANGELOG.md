@@ -5,7 +5,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project uses [Semantic Versioning](https://semver.org/). While the version is
 `0.x`, anything may still change between releases.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-05
+
+Continuous delivery: a reviewed push to `main` now deploys to Cloud Run.
 
 ### Added
 
@@ -21,6 +23,13 @@ project uses [Semantic Versioning](https://semver.org/). While the version is
 ### Fixed
 
 - Alembic now sees every ORM model through a single registry (`app/models.py`).
+
+### Known limitations
+
+- The pinned LiteLLM image (`v1.83.10-stable`) is affected by published
+  security advisories, fixed in later versions. Upgrading it is the next
+  change, kept out of this release so the first automated deploy only tests
+  the pipeline.
 
 ## [0.1.0] - 2026-11-25
 
