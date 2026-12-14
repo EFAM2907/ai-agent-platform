@@ -1,0 +1,104 @@
+name: Deploy
+
+# Continuous delivery to Google Cloud Run. This is a reusable workflow: it has
+# no trigger of its own and ci.yml calls it only after every CI job has passed
+# on a push to main. A reviewer must then approve it (environment "production").
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Pauses here until a reviewer approves. Google only issues credentials to
+    # jobs that run in this environment, on main (see docs/DEPLOY_GCP.md §14).
+    environment:
+      name: production
+      url: ${{ steps.api.outputs.url }}
+    # Never run two deploys at once, and never cancel one halfway.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # lets the job request the OIDC token Google verifies
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION }}
+      REGISTRY: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/ai-agent
+      # One immutable tag per commit: any running revision traces back to code.
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Approving an old run after main has moved on would roll production back.
+      - name: Check this commit is still the tip of main
+        run: |
+          latest="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$latest" != "$GITHUB_SHA" ]; then
+            echo "::error::main is now at $latest. Approve the newer run instead."
+            exit 1
+          fi
+
+      # Built before authenticating, so the build never sees cloud credentials.
+      - name: Build the images
+        run: |
+          docker build -t "$REGISTRY/api:$TAG" .
+          docker build -f mcp_server/Dockerfile -t "$REGISTRY/mcp:$TAG" .
+          docker build -f Dockerfile.litellm -t "$REGISTRY/litellm:$TAG" .
+
+      # Workload Identity Federation: no service account key is stored anywhere.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Push the images
+        run: |
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          for image in api mcp litellm; do
+            docker push "$REGISTRY/$image:$TAG"
+          done
+
+      # Only --image changes: variables, secrets, memory, networking and IAM stay
+      # as configured on each service. Order: LiteLLM, then the API that calls
+      # it, then the MCP server that calls the API. A failed step stops the rest.
+      - name: Deploy and check LiteLLM
+        run: |
+          gcloud run deploy litellm --image "$REGISTRY/litellm:$TAG" \
+            --project "$PROJECT_ID" --region "$REGION" --quiet
+          url="$(gcloud run services describe litellm --project "$PROJECT_ID" --region "$REGION" --format='value(status.url)')"
+          curl --fail --silent --show-error --output /dev/null \
+            --retry 5 --retry-delay 10 --retry-all-errors --max-time 90 \
+            "$url/health/readiness"
+
+      # The new revision runs the database migrations while starting. If they
+      # fail it never becomes ready and the previous revision keeps serving.
+      - name: Deploy and check the API
+        id: api
+        run: |
+          gcloud run deploy api --image "$REGISTRY/api:$TAG" \
+            --project "$PROJECT_ID" --region "$REGION" --quiet
+          url="$(gcloud run services describe api --project "$PROJECT_ID" --region "$REGION" --format='value(status.url)')"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          # /health answers 503 only when the database is unreachable.
+          curl --fail --silent --show-error \
+            --retry 5 --retry-delay 10 --retry-all-errors --max-time 90 \
+            "$url/health"
+
+      - name: Deploy and check the MCP server
+        run: |
+          gcloud run deploy mcp-server --image "$REGISTRY/mcp:$TAG" \
+            --project "$PROJECT_ID" --region "$REGION" --quiet
+          url="$(gcloud run services describe mcp-server --project "$PROJECT_ID" --region "$REGION" --format='value(status.url)')"
+          # "initialize" needs no token; calling a tool does.
+          curl --fail --silent --show-error --output /dev/null \
+            --retry 5 --retry-delay 10 --retry-all-errors --max-time 90 \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json, text/event-stream" \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cd-check","version":"1"}}}' \
+            "$url/mcp"

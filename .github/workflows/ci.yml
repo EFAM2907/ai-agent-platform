@@ -8,9 +8,10 @@ on:
     branches: [main, dev, "release/**"]
   pull_request:
 
-# One run per branch/PR: a newer push cancels the older run.
+# One run per branch/PR: a newer push cancels the older run. Not on main, where
+# each commit gets its own group so a new push never cancels a running deploy.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -115,3 +116,13 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  # Continuous delivery: only a push to main, only after every job above passed.
+  # The called workflow then waits for manual approval before touching anything.
+  deploy:
+    needs: [tests, docker, secrets, frontend]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      contents: read
+      id-token: write

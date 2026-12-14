@@ -5,6 +5,32 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project uses [Semantic Versioning](https://semver.org/). While the version is
 `0.x`, anything may still change between releases.
 
+## [0.2.0] - 2026-12-05
+
+Continuous delivery: a reviewed push to `main` now deploys to Cloud Run.
+
+### Added
+
+- Continuous delivery to Cloud Run (`.github/workflows/deploy.yml`): after CI
+  passes on `main` and a reviewer approves, the images are built, tagged with
+  the commit SHA, pushed and deployed, and each service is checked. GitHub
+  authenticates with Workload Identity Federation, with no stored keys.
+
+### Changed
+
+- CI no longer cancels an in-progress run on `main`.
+
+### Fixed
+
+- Alembic now sees every ORM model through a single registry (`app/models.py`).
+
+### Known limitations
+
+- The pinned LiteLLM image (`v1.83.10-stable`) is affected by published
+  security advisories, fixed in later versions. Upgrading it is the next
+  change, kept out of this release so the first automated deploy only tests
+  the pipeline.
+
 ## [0.1.0] - 2026-11-25
 
 First tagged release: a multi-tenant support agent (FastAPI API, LiteLLM
